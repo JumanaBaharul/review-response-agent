@@ -1,0 +1,25 @@
+name: replyguard-local
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/admin
+    secrets: [admin, app, migration]
+    ports:
+      - "127.0.0.1:${PGPORT:-55432}:5432"
+    volumes:
+      - guard-db:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -U postgres -d replyguard"]
+      interval: 3s
+      retries: 30
+volumes:
+  guard-db:
+secrets:
+  admin:
+    file: ./private/admin
+  app:
+    file: ./private/app
+  migration:
+    file: ./private/migration

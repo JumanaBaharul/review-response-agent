@@ -1,0 +1,24 @@
+﻿# ReplyGuard architecture
+
+## Boundary and identity
+
+React, strict TypeScript, Vite, Tailwind, Lucide and a Radix dialog run under one origin with FastAPI, either through the dev proxy or the built SPA. Session handling, profile and review types, job mechanics, import protections and design tokens were adapted into this repository from the local ReviewLens scaffold. They have no sibling imports. The portable contract and OpenAPI snapshot are local.
+
+The server resolves an actor from an eight-hour opaque session or an allowlisted delegated principal. Argon2id, hashed cookie tokens, origin checks, CSRF, throttled sign-in and explicit role checks are in backend/access.py. Store grants use composite tenant keys. Every mutation locks its actor/path/key, hashes normalized input with RFC 8785 and writes the result and audit event in one transaction. Digest identity includes tenant, store, brand, source, review ID and immutable review fields. Analysis evidence offsets and digest must match. Only the validated sentiment hint reaches the prompt.
+
+## Execution path
+
+1. The API snapshots policy and store context and enqueues ordered tasks against immutable review revisions. Input conflicts require an explicit review revision. A worker claims due rows with SKIP LOCKED and a 100-second lease. Job status and per-row errors survive restarts. Test tenants have a reserved test- prefix and are excluded from ordinary worker claims.
+2. Groq returns constrained JSON. The first call infers sentiment, language, sensitive content and exact quotes before drafting within the same request. The second independently audits the candidate. Human edits skip generation. Provider data cannot supply approval, scores, ownership or receipts. Masking covers common phone, email and URL patterns only. Submit synthetic text without secrets.
+3. A PostgreSQL advisory lock serializes calls across workers. The ledger reserves 3,200 tokens for 61 seconds per start, limits starts to 40 per rolling day and extends cooldown for tighter remaining quotas or Retry-After. The timeout is 30 seconds with up to two transient retries per phase. Large prompts can fail with PROMPT_TOO_LARGE. Quotas are local to one database. Never operate two live database instances with one key.
+4. Each candidate passes deterministic privacy, commitment, repetition, script-specific and safety checks plus semantic audit. Evidence must occur in the original. Legal, health, financial and other risk flags require a specialist who also holds approval rights. Unsafe text stays in restricted server storage. Human review is always required. This is a prototype with fallible multilingual classification.
+5. The pinned E5 encoder uses the same query prefix and normalized 384-dimensional vectors for every comparison. Oversize sequences fail closed. Exact pgvector cosine search runs after taking a tenant-brand transaction lock. Store and sibling maxima remain separate. The displayed uniqueness is 1 minus the clamped maximum. Cold start has no score. Equality passes the semantic check. Exact matches, repeated openings and generic phrases can still block. Later rejected collisions do not displace an earlier winner. Quarantined attempts participate in collision checks. Prompt history uses recent eligible local text and retry exclusions. Only accessible eligible text appears as a nearest prior draft.
+6. Approval and dispatch recheck the current review, policy, generation outcome and intervening history. Editing increments the expected revision and resets approval. A simulation receipt binds the approved text hash, actor and revision, with one simulation per review identity. Workbook delivery remains Pending and Published Date stays blank. The history endpoint shows previous decisions and edit reasons.
+
+## Delivery boundary
+
+The server rejects every live dispatch. The isolated [GBP adapter](../backend/gbp.py) follows Google's [updateReply reference](https://developers.google.com/my-business/reference/rest/v4/accounts.locations.reviews/updateReply). Tests use a mock HTTP transport. Before connecting it, implement and verify OAuth token custody, account ownership, verified location and remote review mapping, explicit live intent, permanent delivery reservation and reconciliation. Never retry an unknown result without reconciliation. No Google requests were made. No real published history was imported.
+
+## Limits
+
+A single service process polls PostgreSQL. The prototype does exact scans, retains raw reviews and internal attempts, has no retention scheduler, and assumes preprovisioned memberships. The UI loads the most recent 100 jobs and replies. The API supports pagination. Imports are limited to 100 rows and 2 MB per selected store. Production deployment requires TLS, secret management, retention and privacy controls, stronger abuse protection, monitoring, backups and independently adjudicated language tests.
