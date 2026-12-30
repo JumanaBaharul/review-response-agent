@@ -164,6 +164,10 @@ class Uniqueness(Strict):
 
 
 class Reply(Root):
+    google_available: bool = False
+    review_language: str | None = None
+    review_date: str | None = None
+    needs_refresh: bool = False
     response_id: str
     revision: int = Field(ge=1)
     review_ref: str

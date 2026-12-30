@@ -528,6 +528,56 @@
         }
       }
     },
+    "/v1/responses/{id}/regenerate": {
+      "post": {
+        "summary": "Regenerate",
+        "operationId": "regenerate_v1_responses__id__regenerate_post",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 128,
+              "title": "Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Regenerate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/responses/{id}/revisions": {
       "post": {
         "summary": "Edit",
@@ -965,6 +1015,44 @@
                 "schema": {
                   "$ref": "#/components/schemas/Job"
                 }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/responses/{id}/export": {
+      "get": {
+        "summary": "Export Response",
+        "operationId": "export_response_v1_responses__id__export_get",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 128,
+              "title": "Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
               }
             }
           },
@@ -2144,6 +2232,39 @@
         ],
         "title": "Publish"
       },
+      "Regenerate": {
+        "properties": {
+          "schema_version": {
+            "type": "string",
+            "const": "1.0",
+            "title": "Schema Version"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Revision"
+          },
+          "preferred_language": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-zA-Z]{2,3}(-[A-Za-z0-9]{2,8})*$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preferred Language"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "schema_version",
+          "revision"
+        ],
+        "title": "Regenerate"
+      },
       "Replies": {
         "properties": {
           "schema_version": {
@@ -2185,6 +2306,38 @@
             "type": "string",
             "const": "1.0",
             "title": "Schema Version"
+          },
+          "google_available": {
+            "type": "boolean",
+            "title": "Google Available",
+            "default": false
+          },
+          "review_language": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Language"
+          },
+          "review_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Date"
+          },
+          "needs_refresh": {
+            "type": "boolean",
+            "title": "Needs Refresh",
+            "default": false
           },
           "response_id": {
             "type": "string",

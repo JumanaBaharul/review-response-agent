@@ -157,6 +157,8 @@ def test_workflow():
         return api.get("/v1/" + path).json()
 
     assert get()["uniqueness"]["uniqueness_score"] is None
+    original_date = get()["review_date"]
+    assert original_date == g["review"]["review_date"]
     pub = dict(revision=1, mode="sandbox")
     post(path + "/publish", pub, 409)
     decision = dict(revision=1, decision="Approved", reason="Checked")
@@ -171,6 +173,7 @@ def test_workflow():
     )
     post(path + "/publish", pub, 409)
     finish(edit)
+    assert get()["review_date"] == original_date
     assert get()["revision"] == 2 and get()["approval_status"] == "Pending"
     history = api.get("/v1/" + path + "/history").json()
     assert (
@@ -191,6 +194,12 @@ def test_workflow():
     assert res.status_code == 202, res.text
     bulk = finish(res.json())
     assert bulk["status"] == "partial"
+    first = bulk["rows"][0]
+    path = "/v1/responses/" + first["result_id"] + "/export"
+    single = load_workbook(BytesIO(api.get(path).content))
+    assert single.active.max_row == 2 and single.active["A2"].value == first["review_id"]
+    other, _ = client()
+    assert other.get(path).status_code == 404
     w = load_workbook(BytesIO(api.get("/v1/exports/" + bulk["job_id"]).content))
     assert (
         w.sheetnames == ["Responses"]
@@ -233,3 +242,77 @@ def test_sandbox():
         assert query(
             c, "select extversion from pg_extension where extname='vector'"
         ).scalar() in ("1.0.0", "0.8.6")
+
+
+def test_regenerate_stale_reply_and_recheck():
+    api, t = client()
+
+    def send(path, payload):
+        return api.post(
+            "/v1/" + path,
+            json=dict(payload, schema_version="1.0"),
+            headers={"Idempotency-Key": uid()},
+        )
+
+    job = send("responses", fixtures[2]).json()
+
+    def finish(job):
+        for _ in range(24):
+            state = api.get("/v1/jobs/" + job["job_id"]).json()
+            if state["status"] == "succeeded":
+                return state["result_id"]
+            time.sleep(0.05)
+            step(fake, t)
+        raise AssertionError(state)
+
+    rid = finish(job)
+    with engine.begin() as c:
+        query(c, "update results set version='old' where id=:id", id=rid)
+    url = "responses/" + rid + "/regenerate"
+    assert send(url, dict(revision=1, preferred_language="zz")).status_code == 422
+    second = send(url, dict(revision=1, preferred_language="en"))
+    assert second.status_code == 202
+    assert send(url, dict(revision=1)).status_code == 409
+    assert finish(second.json()) == rid
+    current = api.get("/v1/responses/" + rid).json()
+    assert current["revision"] == 2 and len(current["timeline"]) == 3
+    assert current["generated_response"] is None
+    assert current["approval_status"] == "Pending"
+    assert len(api.get("/v1/responses/" + rid + "/history").json()["items"]) == 2
+
+
+@pytest.mark.parametrize(
+    "language,phrase",
+    [
+        ("ta", "உங்கள் மதிப்புமிக்க கருத்துக்கு நன்றி"),
+        ("hi", "आपकी बहुमूल्य प्रतिक्रिया के लिए धन्यवाद"),
+        ("en", "We really value your feedback."),
+    ],
+)
+def test_generic_language(language, phrase):
+    from backend.policy import compare, script_matches
+
+    assert script_matches(language, phrase)
+    with engine.connect() as c:
+        result = compare(c, dict(t=uid(), b="b1", s="s1"), phrase, [0.1] * 384, 0.9, 1)
+        assert result["lexical"] and result["decision"] == "retry"
+
+
+def test_unrelated_reply_with_positive_audit():
+    api, tenant = client()
+    request = dict(fixtures[2], review=dict(fixtures[2]["review"],
+                   review_text="The lemon rice was delicious.", star_rating=5))
+    result = api.post("/v1/responses", json=request, headers={"Idempotency-Key":uid()}).json()
+
+    def wrongly_approved(r, snap, *args):
+        if snap.get("candidate"):
+            return dict(fake(r, snap), review_sentiment="Positive")
+        return dict(fake(r, snap), sentiment="Positive")
+
+    for _ in range(6):
+        time.sleep(.05)
+        step(wrongly_approved, tenant)
+    job = api.get("/v1/jobs/" + result["job_id"]).json()
+    body = api.get("/v1/responses/" + job["result_id"]).json()
+    assert not body["generated_response"]
+    assert any("OFF_TOPIC" in attempt["issues"] for attempt in body["timeline"])

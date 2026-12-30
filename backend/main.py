@@ -15,6 +15,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 from starlette.exceptions import HTTPException
 
+import httpx
+
+from backend import gbp
 from backend.access import fail, mutate, router, scope, session
 from backend.db import engine, lock, one, query, rows
 from backend.domain import (
@@ -32,9 +35,9 @@ from backend.domain import (
 )
 from backend.excel import parse, workbook
 from backend.jobs import Conflict, enqueue, error, refresh, report, snapshot, step, uid
-from backend.policy import compare, unsafe
+from backend.policy import compare, sensitive, unsafe
 from backend.resources import Analysis, Job, Replies, Reply
-from backend.semantic import cache_ready, embed
+from backend.semantic import cache_ready, embed, relevant
 
 
 @asynccontextmanager
@@ -292,6 +295,11 @@ class Generate(Submit):
     policy_version: ID
 
 
+class Regenerate(Root):
+    revision: int = Field(ge=1)
+    preferred_language: Lang | None = None
+
+
 class Edit(Root):
     revision: int = Field(ge=1)
     text: Text
@@ -307,6 +315,18 @@ class Decision(Root):
 class Publish(Root):
     revision: int = Field(ge=1)
     mode: Literal["sandbox", "live"]
+
+
+# Resolve old and new drafts against the original review, including manual
+# reviews with no supplied date. A regeneration creates a new job.
+REVIEW_DATES = """
+    select r.*, v.body->>'language_hint' review_language, coalesce(v.body->>'review_date', first_seen.submitted) review_date
+    from results r join reviews v using(t,b,s,ref,rev)
+    left join lateral (
+        select to_char(min(j.created) at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') submitted from tasks q join jobs j on q.job=j.id
+        where q.t=r.t and q.b=r.b and q.s=r.s and q.ref=r.ref and q.rev=r.rev
+    ) first_seen on true
+"""
 
 
 def response(c, a, id):
@@ -328,12 +348,16 @@ def responses(
 ):
     with session(req) as (c, a):
         p = scope(c, a, brand_id, store_id)
+        profile = profiles(c, p)
+        current = snapshot(**profile)["version"]
+        live = gbp.configured(p, profile["store"].get("gbp_location_id"))
         return page(
             [
-                x["body"]
+                dict(x["body"], review_language=x["review_language"], review_date=x["review_date"], needs_refresh=x["version"] != current,
+                     google_available=live and x["body"].get("source") == "gbp")
                 for x in rows(
                     c,
-                    "select body from results where t=:t and b=:b and s=:s order by created desc",
+                    REVIEW_DATES + " where r.t=:t and r.b=:b and r.s=:s order by r.created desc,r.id",
                     **p,
                 )
                 if not approval_status
@@ -347,7 +371,9 @@ def responses(
 @api.get("/responses/{id}")
 def detail(req: Request, id: ID) -> Reply:
     with session(req) as (c, a):
-        return response(c, a, id)[1]["body"]
+        p, row = response(c, a, id)
+        dated = one(c, REVIEW_DATES + " where r.id=:id and r.t=:t", id=id, t=p["t"])
+        return dict(row["body"], review_language=dated["review_language"], review_date=dated["review_date"])
 
 
 @api.get("/responses/{id}/history")
@@ -375,10 +401,12 @@ def history(req: Request, id: ID, cursor: Cursor = 0, limit: Limit = 100):
 
 
 def transition(req, id, x, role):
+    dispatch = None
     with session(req, role) as (c, a):
         p, _ = response(c, a, id)
 
         def action():
+            nonlocal dispatch
             lock(c, p["t"] + p["b"])
             _, row = response(c, a, id)
             b = row["body"]
@@ -392,7 +420,10 @@ def transition(req, id, x, role):
             if (
                 x.revision != b["revision"]
                 or row["rev"] != review["rev"]
-                or (row["version"] != snap["version"] and not isinstance(x, Edit))
+                or (
+                    row["version"] != snap["version"]
+                    and not isinstance(x, (Edit, Regenerate))
+                )
                 or b["generation_status"] == "running"
             ):
                 fail(409, "Stale revision or configuration")
@@ -402,36 +433,48 @@ def transition(req, id, x, role):
                 **p,
                 ref=row["ref"],
             ):
-                fail(409, "Already simulated")
+                fail(409, "Delivery already recorded")
             r = Review(**dict(review["body"], business=snap["business"]))
-            if isinstance(x, Edit):
+            if isinstance(x, (Edit, Regenerate)):
+                manual = isinstance(x, Edit)
+                language = b["response_language"] if manual else x.preferred_language
+                if language and language not in snap["brand"]["supported_languages"]:
+                    fail(422, "Unsupported response language")
                 snap.update(
                     edit=id,
-                    edit_reason=x.reason,
+                    regenerate=not manual,
+                    specialist=sensitive(r.review_text) or (manual and "SPECIALIST" in b["reason_codes"]),
+                    edit_reason=x.reason if manual else "New draft requested",
                     revision=x.revision + 1,
-                    language=b["response_language"],
+                    language=language,
                 )
                 job = enqueue(c, p, a["actor"], req.state.trace, snap, [(1, r, None)])
-                ctx = dict(
-                    draft=dict(
-                        reply=x.text,
-                        sentiment=b["review_sentiment"],
-                        language=b["response_language"],
-                        quotes=b["supporting_quotes"] or [r.review_text],
-                        sensitive="SPECIALIST" in b["reason_codes"],
+                if manual:
+                    ctx = dict(
+                        draft=dict(
+                            reply=x.text,
+                            sentiment=b["review_sentiment"],
+                            language=b["response_language"],
+                            quotes=b["supporting_quotes"] or [r.review_text],
+                            sensitive="SPECIALIST" in b["reason_codes"],
+                        )
                     )
-                )
-                query(
-                    c,
-                    "update tasks set context=:ctx where job=:j",
-                    ctx=ctx,
-                    j=job["job_id"],
-                )
+                    query(
+                        c,
+                        "update tasks set context=:ctx where job=:j",
+                        ctx=ctx,
+                        j=job["job_id"],
+                    )
                 for key in ("approved_hash", "decision_reason", "decided_by"):
                     b.pop(key, None)
                 b.update(
                     revision=x.revision + 1,
                     generation_status="running",
+                    error=None,
+                    timeline=[],
+                    manual_review_reason=None,
+                    reason_codes=["SPECIALIST"] if snap["specialist"] else [],
+                    simulation_status=None,
                     approval_status="Pending",
                     generated_response=None,
                     guardrail_status="Flagged",
@@ -439,7 +482,8 @@ def transition(req, id, x, role):
                 )
             else:
                 publishing = isinstance(x, Publish)
-                if publishing and x.mode != "sandbox":
+                live = publishing and x.mode == "live"
+                if live and (r.source != "gbp" or not gbp.configured(p, r.business.gbp_location_id)):
                     fail(403, "Live GBP authorization unavailable")
                 if publishing and (
                     b["approval_status"] != "Approved"
@@ -461,14 +505,18 @@ def transition(req, id, x, role):
                         and "specialist" not in a["roles"]
                     ):
                         fail(403)
+                    vector = embed(b["generated_response"])
+                    if not relevant(r.review_text, vector):
+                        fail(409, "Rewrite this reply to address the customer’s feedback.")
                     u = compare(
                         c,
                         p,
                         b["generated_response"],
-                        embed(b["generated_response"]),
+                        vector,
                         snap["brand"]["max_similarity"],
                         b["uniqueness"]["attempts"],
                         b["memory_id"],
+                        response_id=id,
                     )
                     if u["decision"] != "pass":
                         fail(409, "Conflicting reply")
@@ -483,13 +531,25 @@ def transition(req, id, x, role):
                         actor=a["actor"],
                         d=b["approved_hash"],
                     )
-                    b["simulation_status"] = "succeeded"
+                    if live:
+                        try:
+                            grant, token = gbp.preflight(p, r, b["approved_hash"])
+                        except PermissionError:
+                            fail(403, "Google authorization unavailable")
+                        except (ValueError, httpx.HTTPError):
+                            fail(409, "Check the original Google review before publishing")
+                        dispatch = (grant, token, b["generated_response"])
+                        b.update(publish_mode="live", publishing_status="Pending")
+                    else:
+                        b["simulation_status"] = "succeeded"
                     job = enqueue(
                         c, p, a["actor"], req.state.trace, snap, [(1, r, None)]
                     )
                     query(
                         c,
-                        "update tasks set status='succeeded',result=:id where job=:j",
+                        "update tasks set status=:state,error=:err,result=:id where job=:j",
+                        state="failed" if live else "succeeded",
+                        err=error("GOOGLE_UNCONFIRMED", req.state.trace) if live else None,
                         id=id,
                         j=job["job_id"],
                     )
@@ -517,7 +577,37 @@ def transition(req, id, x, role):
             query(c, "update results set body=:body where id=:id", body=b, id=id)
             return job
 
-        return mutate(c, a, req, x.model_dump(), action)
+        result = mutate(c, a, req, x.model_dump(), action)
+    if not dispatch:
+        if isinstance(x, Publish) and x.mode == "live":
+            with engine.connect() as c:
+                return report(c, result["job_id"])
+        return result
+
+    # Commit the receipt before external I/O. Never replay ambiguous writes.
+    state, published_at = gbp.send(*dispatch)
+    if state == "unknown":
+        return result
+    confirmed = state == "confirmed"
+    patch = dict(publishing_status="Published" if confirmed else "Failed",
+                 published_at=published_at if confirmed else None)
+    with engine.begin() as c:
+        lock(c, p["t"] + p["b"])
+        query(c, "update results set body=body||cast(:patch as jsonb) where id=:id",
+              patch=patch, id=id)
+        query(c, "update lineage set body=body||cast(:patch as jsonb) where id=:id and revision=:rev",
+              patch=patch, id=id, rev=x.revision)
+        query(c, "update tasks set status=:state,error=:err where job=:j",
+              state="succeeded" if confirmed else "failed",
+              err=None if confirmed else error("GOOGLE_FAILED", req.state.trace),
+              j=result["job_id"])
+        refresh(c, result["job_id"])
+        return report(c, result["job_id"])
+
+
+@api.post("/responses/{id}/regenerate", status_code=202)
+def regenerate(req: Request, id: ID, x: Regenerate) -> Job:
+    return transition(req, id, x, "editor")
 
 
 @api.post("/responses/{id}/revisions", status_code=202)
@@ -643,7 +733,7 @@ def jobs(
         p = scope(c, a, brand_id, store_id)
         ids = rows(
             c,
-            "select id from jobs where t=:t and b=:b and s=:s order by created desc",
+            "select id from jobs where t=:t and b=:b and s=:s order by created desc,id",
             **p,
         )
         result = page(ids, cursor, limit)
@@ -665,6 +755,7 @@ def retry(req: Request, j: str, x: Root) -> Job:
 
         def action():
             job = owned(c, a, j)
+            lock(c, a["t"] + job["b"])
             if job["snapshot"].get("edit"):
                 current = response(c, a, job["snapshot"]["edit"])[1]["body"]
                 if (
@@ -734,6 +825,20 @@ def download(req, ids):
             headers={
                 "Content-Disposition": "attachment; filename=ReplyGuard-Sandbox.xlsx"
             },
+        )
+
+
+@api.get("/responses/{id}/export")
+def export_response(req: Request, id: ID):
+    with session(req) as (c, a):
+        _, row = response(c, a, id)
+        body = row["body"]
+        if body["generation_status"] == "running":
+            fail(409, "Wait for the draft to finish.")
+        return Response(
+            workbook([body]),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": "attachment; filename=ReplyGuard-Response.xlsx"},
         )
 
 
