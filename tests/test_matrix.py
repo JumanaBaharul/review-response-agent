@@ -123,7 +123,7 @@ def test_xlsx_contract():
         "Pending",
         "Pending",
         None,
-        "INVALID_ROW",
+        "Check the required fields, store, review date and rating (1 to 5).",
     )
 
 

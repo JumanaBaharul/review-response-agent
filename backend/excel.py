@@ -112,6 +112,32 @@ def append(sh, values, row):
             sh.column_dimensions[get_column_letter(cell.column)].width = 28
 
 
+def error_details(item):
+    error = item.get("error")
+    codes = (error.get("code") if isinstance(error, dict) else error) or item.get("manual_review_reason")
+    if not codes:
+        return None
+    messages = {
+        "MODEL_UNCONFIGURED": "Ask an administrator to configure response generation.",
+        "INVALID_ROW": "Check the required fields, store, review date and rating (1 to 5).",
+        "DUPLICATE": "This review ID appears more than once. Use a unique ID.",
+        "REVISION_REQUIRED": "This review ID already has different feedback. Check the original.",
+        "STALE_CONFIGURATION": "Generate a new reply using the current settings.",
+        "OFF_TOPIC": "Rewrite the reply to address the review.",
+        "SENTIMENT": "Check the tone against the original feedback.",
+        "REPETITION": "Rewrite the reply to avoid repeating previous wording.",
+        "CONTENT_HOLD": "Check the reply for unsupported claims or sensitive information.",
+        "LANGUAGE": "Check the selected reply language.",
+        "EVIDENCE": "Check the reply against the original review.",
+        "INCOMPLETE_REPLY": "Address all parts of the feedback.",
+    }
+    return " ".join(dict.fromkeys(
+        "Specialist approval required." if code.startswith("SPECIALIST") else
+        messages.get(code, "Check processing activity in ReplyGuard and retry.")
+        for code in codes.split(", ")
+    ))
+
+
 def workbook(items: list[dict]) -> bytes:
     w = Workbook()
     w.properties.title = "ReplyGuard Sandbox"
@@ -132,12 +158,7 @@ def workbook(items: list[dict]) -> bytes:
                 x.get("approval_status", "Pending"),
                 x.get("publishing_status", "Pending"),
                 x.get("published_at"),
-                (
-                    x["error"].get("code")
-                    if isinstance(x.get("error"), dict)
-                    else x.get("error")
-                )
-                or x.get("manual_review_reason"),
+                error_details(x),
             ],
             n,
         )
