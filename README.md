@@ -1,6 +1,6 @@
 ﻿# ReplyGuard AI
 
-Assignment 4 standalone review response studio. Generate replies through Groq, compare drafts using a local multilingual encoder and pgvector, then edit, approve and simulate delivery. Use synthetic data. Live Google delivery is disabled.
+Assignment 4 standalone review response studio. Generate replies through Groq, compare drafts using a local multilingual encoder and pgvector, then edit, approve and simulate delivery. Use synthetic data. Live Google delivery is disabled by default.
 
 ## Assignment 4 coverage
 
@@ -48,9 +48,13 @@ Open the [built UI](http://127.0.0.1:8002) with the locally generated operator c
 
 ## Known limitations
 
-The recorded offline run passed 53 tests with provider doubles, local E5 and PostgreSQL. The guard-6 changes to retry instructions, coverage review and prompt sizing have **not yet been validated live**. The rolling 40-start budget was exhausted at the last check. Short, mixed and multilingual generation quality and a real human-approved integrated sandbox run remain open. A passing offline suite does not measure the live rejection rate.
+The guard-8 audit independently checks sentiment and regional language commitments. A separate local check holds replies with review similarity below 0.77 using the pinned multilingual E5 encoder. This provisional threshold was chosen from a small synthetic sample. It may miss unrelated replies or flag valid paraphrases, especially across languages. It is separate from the brand’s maximum similarity to earlier replies. Offline tests cannot establish live response quality.
 
-See [evaluation and coverage](docs/EVALUATION.md) for historical prompts through guard-4 and the guard-5 review. The current guard-6 prompt changes the configuration fingerprint. Earlier drafts remain visible but require a fresh validated revision before approval or simulation. Restart API and worker together. Jobs queued under an obsolete prompt fail with STALE_CONFIGURATION before inference. Review and resubmit under the current configuration. Use fresh synthetic review IDs for the demo. The default 0.90 cosine limit is supplemented by phrase checks, including two narrow bilingual phrase families. These checks cannot establish general translation equivalence.
+### Optional Google publishing
+
+Use an approved Google Business Profile project and a verified location you manage. Set server environment variables GBP_TENANT_ID, GBP_BRAND_ID, GBP_STORE_ID, GBP_ACCOUNT_ID and GBP_LOCATION_ID to bind one store. Supply a short-lived GBP_ACCESS_TOKEN with business.manage scope through a secret manager and enable GBP_LIVE=1. Rotate tokens manually. Never commit credentials. Submit the actual Google review via API with source gbp and its original ID, text and rating. Only a publisher can confirm public delivery of an approved reply. The server reads the review before sending and refuses changed or already answered reviews. Avoid concurrent external edits between read and write. Unconfirmed writes require manual reconciliation on Google. No automatic replay. This path has no live Google verification.
+
+See [evaluation and coverage](docs/EVALUATION.md) for historical prompts through guard-4 and the guard-5 review. The current guard-8 prompt changes the configuration fingerprint. Earlier drafts remain visible but require a fresh validated revision before approval or simulation. Restart API and worker together. Jobs queued under an obsolete prompt fail with STALE_CONFIGURATION before inference. Review and resubmit under the current configuration. Use fresh synthetic review IDs for the demo. The default 0.90 cosine limit is supplemented by phrase checks, including two narrow bilingual phrase families. These checks cannot establish general translation equivalence.
 
 ## Verification
 
@@ -71,7 +75,7 @@ npm.cmd run build
 
 The last command refreshes [OpenAPI](docs/openapi.json). Optional **& $py -m scripts.check_setup** uses the locally cached pgvector PG17 image and port 55439 for a temporary clean startup. Run **& $py -m scripts.provision samples** to regenerate the sample workbook. Only use the venv interpreter.
 
-Live evaluation is opt-in and consumes shared Groq quota. Stop the worker first. Run **& $py -m scripts.evaluate** for three synthetic drafts and three audits, **& $py -m scripts.short_probe** for five draft-only cases, or **& $py -m scripts.live_queue 3** for the staff case through the durable queue. These use the provisioned synthetic tenant and assume policy 1. Set aside at least a minute per request including audits. No Google credentials are needed.
+Live evaluation is opt-in and consumes shared Groq quota. Stop the worker first. Run **& $py -m scripts.evaluate** for three synthetic drafts and three audits, **& $py -m scripts.short_probe** for five draft-only cases, or **& $py -m scripts.live_queue 3** for the staff case through the durable queue. These use the provisioned synthetic tenant and assume policy 1. ReplyGuard serializes requests and waits for provider rate-limit resets and Retry-After headers. There is no fixed daily request cap. Intermediate duplicates can be rejected locally before audit. Every usable reply still requires an independent audit. No Google credentials are needed.
 
 ## API and operator references
 
@@ -80,3 +84,13 @@ Live evaluation is opt-in and consumes shared Groq quota. Stop the worker first.
 - [Evaluation](docs/EVALUATION.md)
 
 Use POST /v1/session with schema_version 1.0 and the local username and password. Send the cookie, exact Origin and X-CSRF-Token plus a unique Idempotency-Key per mutation. Use the registered Business snapshot without store envelope fields. See the S01 JSON in the contract and the executable example in scripts/live_queue.py. Platform access additionally requires REPLYGUARD_SERVICE_TOKEN, explicit SERVICE_ACTORS allowlisting, X-Actor-ID, X-Tenant-ID and local grants. INTEGRATED=1 reserves common store writes for delegated access. Keep development ports on loopback. Never distribute .env, private, artifacts, database volumes or the assessment PDF.
+
+## ReplyGuard walkthrough
+
+For an optional local demo run `python -m scripts.demo` after provisioning the single-operator workspace and caching the encoder. The script adds five separate sample brands with two locations each. It skips existing brands. The examples use hand-written reviews, replies and illustrative decisions. The script runs the local similarity checker without calling Groq or Google.
+
+Open Lotus (Sample) in Inbox, then choose History. All permitted stores are included automatically across pages. New reviews and workbook imports use the first permitted store. Existing replies retain their original store. The Velachery lemon rice example records a rejected duplicate followed by a distinct reply. Maple and Birch show specialist review. Response Studio shows the closest permitted prior reply, revision history and similarity percentages. Manual edits get one validation pass. Regenerate response creates a fresh version with current settings and the configured retry limit. It consumes provider quota and requires a new decision. Approved replies can be simulated locally only.
+
+Similarity thresholds apply to validated drafts across the brand, including approved and published replies. Withheld attempts remain in history for exact duplicate checks. Every corrected draft still needs an independent content audit.
+
+For short, single English complaints, a direct apology covering every substantive review term can resolve a coverage disagreement. Other audit failures still block the draft. Superseded pending summaries that lack an acknowledgement remain exact-match history for their own review.
