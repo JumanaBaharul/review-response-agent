@@ -32,3 +32,16 @@ def cache_ready() -> bool:
         isinstance(try_to_load_from_cache(MODEL, name, revision=REV), str)
         for name in ("config.json", "model.safetensors", "tokenizer.json")
     )
+
+
+# Independent low-similarity backstop for this pinned encoder. The provider
+# still checks grounding, coverage and tone. Split long inputs without truncation.
+def relevant(review: str, reply_vector: list[float]) -> bool:
+    try:
+        vector = embed(review)
+    except ValueError:
+        if len(review) < 2:
+            raise
+        mid = len(review) // 2
+        return relevant(review[:mid], reply_vector) or relevant(review[mid:], reply_vector)
+    return sum(a * b for a, b in zip(vector, reply_vector, strict=True)) >= 0.77

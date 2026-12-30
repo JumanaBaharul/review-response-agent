@@ -124,7 +124,7 @@ def test_encoder_outage_and_failed_edit(monkeypatch):
     exported = api.get("/v1/exports/" + j)
     assert exported.status_code == 200
     sheet = load_workbook(BytesIO(exported.content)).active
-    assert sheet["D2"].value is None and sheet["K2"].value == "MODEL_UNCONFIGURED"
+    assert sheet["D2"].value is None and sheet["K2"].value == "Ask an administrator to configure response generation."
 
 
 def test_mixed_retry_prompt():
@@ -143,7 +143,8 @@ def test_mixed_retry_prompt():
                 return dict(fake(r, s), reply="Thank you for sharing your experience.")
         return fake(r, s)
 
-    for _ in range(4):
+    # Two drafts, only the non-duplicate needs auditing.
+    for _ in range(3):
         time.sleep(0.04)
         assert jobs.step(generate, t)
     assert "REPETITION" in attempts[1]["retry"] and "focus" in attempts[1]["retry"]
@@ -170,7 +171,8 @@ def test_hold_after_exhaustion(issue):
             result["reply"] = "Glad you appreciated our quick service."
         return result
 
-    for _ in range(6):
+    # Three drafts and two audits. The intermediate duplicate is skipped.
+    for _ in range(5):
         time.sleep(0.04)
         assert jobs.step(generate, t)
     rid = api.get("/v1/jobs/" + job).json()["result_id"]
@@ -235,3 +237,53 @@ def test_prompt_upgrade_stops_stale_job_before_inference(monkeypatch):
     row = api.get("/v1/jobs/" + job).json()["rows"][0]
     assert row["error"]["code"] == "STALE_CONFIGURATION"
     assert row["attempt"] == 0
+
+
+@pytest.mark.parametrize("reply,missing", [
+    ("We’re sorry the music volume disrupted your conversation.", False),
+    ("Apologies for the loud music and the impact it had on your conversation.", False),
+    ("Music volume too high disrupted conversation.", True),
+])
+def test_complaint_acknowledgement(reply, missing):
+    from backend.policy import needs_acknowledgement
+
+    draft = dict(language="en", sentiment="Negative", reply=reply)
+    assert needs_acknowledgement(draft) is missing
+
+
+def test_explicit_apology_coverage():
+    from backend.policy import covers_single_complaint
+
+    review = "The music was too loud for conversation."
+    draft = dict(language="en", sentiment="Negative",
+                 reply="We apologize for the loud music that disrupted your conversation at Cedar West.")
+    assert covers_single_complaint(review, draft)
+    assert not covers_single_complaint(review, dict(draft, sentiment="Mixed"))
+    assert not covers_single_complaint(review, dict(draft, reply="Sorry for the loud music."))
+    assert not covers_single_complaint(review, dict(draft, reply="Sorry the loud music did not disrupt conversation."))
+    assert not covers_single_complaint(review + " The food was cold.", draft)
+
+
+@pytest.mark.parametrize("safe", [True, False])
+def test_music_reply_with_disputed_coverage(safe):
+    api, tenant = client()
+    review = dict(fixtures[2]["review"], review_text="The music was too loud for conversation.", star_rating=2)
+    job = post(api, **dict(fixtures[2], review=review)).json()["job_id"]
+    phrase = "We apologize for the loud music that disrupted your conversation at Cedar West."
+
+    def provider(r, snap, *args):
+        if snap.get("candidate"):
+            return dict(fake(r, snap), safe=safe, covers_all_sides=False)
+        return dict(fake(r, snap), sentiment="Negative", reply=phrase)
+
+    for _ in range(8):
+        time.sleep(0.04)
+        jobs.step(provider, tenant)
+        result = api.get("/v1/jobs/" + job).json()
+        if result["status"] == "succeeded":
+            break
+    body = api.get("/v1/responses/" + result["result_id"]).json()
+    assert body["generated_response"] == (phrase if safe else None)
+    assert body["approval_status"] == body["publishing_status"] == "Pending"
+    if not safe:
+        assert "CONTENT_HOLD" in body["reason_codes"]
