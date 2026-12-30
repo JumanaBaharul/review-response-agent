@@ -24,6 +24,14 @@ export type Check = {
   issues: string[];
 };
 export type Reply = {
+  review_language?: string | null;
+  review_date?: string | null;
+  needs_refresh?: boolean;
+  business_name: string;
+  store_id: string;
+  google_available?: boolean;
+  publish_mode?: string;
+  publishing_status: string;
   decision_reason?: string;
   edit_reason?: string;
   decided_by?: string;
@@ -75,7 +83,7 @@ export type Job = {
     result_id: string | null;
     attempt: number;
     next_attempt: string | null;
-    error: null | { message: string; retryable: boolean };
+    error: null | { code: string; message: string; retryable: boolean };
   }[];
 };
 export type Preview = {
@@ -95,6 +103,7 @@ export async function call<T>(
   data?: object,
   method = data ? "POST" : "GET",
   version?: string,
+  signal?: AbortSignal,
 ): Promise<T> {
   const headers: Record<string, string> = {
     "X-CSRF-Token": csrf,
@@ -107,11 +116,11 @@ export async function call<T>(
     headers["Content-Type"] = "application/json";
     body = JSON.stringify({ schema_version: "1.0", ...data });
   }
-  const res = await fetch("/v1/" + path, { headers, method, body });
+  const res = await fetch("/v1/" + path, { headers, method, body, signal });
   if (!res.ok) {
     const e = (await res.json()).error;
     throw Error(
-      (e?.message ?? "Request failed") + " · " + (e?.trace_id ?? res.status),
+      e?.message || "Could not complete the request. Please try again.",
     );
   }
   if (path === "exports") return (await res.blob()) as T;
